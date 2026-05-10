@@ -11,10 +11,75 @@
 
 const express = require('express');
 const cors = require('cors');
+const Database = require('better-sqlite3');
+const { v4: uuidv4 } = require('uuid');
+const path = require('path');
+const fs = require('fs');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
+
+// ── SQLite request logging ──────────────────────────────────────────────────
+const logsDir = path.join(__dirname, 'logs');
+if (!fs.existsSync(logsDir)) fs.mkdirSync(logsDir);
+
+const db = new Database(path.join(logsDir, 'requests.db'));
+db.pragma('journal_mode = WAL');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS request_logs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id        TEXT,
+    timestamp       TEXT,
+    level           TEXT,
+    method          TEXT,
+    path            TEXT,
+    request_body    TEXT,
+    status_code     INTEGER,
+    response_body   TEXT,
+    error_message   TEXT,
+    error_traceback TEXT
+  )
+`);
+
+const insertLog = db.prepare(`
+  INSERT INTO request_logs (trace_id, timestamp, level, method, path, request_body, status_code, response_body, error_message, error_traceback)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
+app.use((req, res, next) => {
+  const traceId = uuidv4();
+  req.traceId = traceId;
+  const startTime = new Date().toISOString();
+  const origJson = res.json.bind(res);
+
+  res.json = (body) => {
+    const statusCode = res.statusCode;
+    const level = statusCode >= 500 ? 'ERROR' : statusCode >= 400 ? 'WARNING' : 'INFO';
+    const errorMessage = (level === 'ERROR' || level === 'WARNING') && body && body.error ? body.error : null;
+
+    try {
+      insertLog.run(
+        traceId,
+        startTime,
+        level,
+        req.method,
+        req.originalUrl,
+        JSON.stringify(req.body || {}),
+        statusCode,
+        JSON.stringify(body),
+        errorMessage,
+        null
+      );
+    } catch (e) {
+      console.error('Log write failed:', e.message);
+    }
+
+    return origJson(body);
+  };
+
+  next();
+});
 
 // ── In-memory store ──────────────────────────────────────────────────────────
 let cart = [];       // [{ id, name, emoji, price, qty }]
@@ -109,8 +174,8 @@ app.post('/api/coupon/apply', (req, res) => {
 
 // GET /api/cart/total
 app.get('/api/cart/total', (req, res) => {
-  // BUG-01: subtotal ignores qty — counts each product once regardless of quantity
-  const subtotal = cart.reduce((sum, item) => sum + item.price, 0);
+  // FIX-01: subtotal now correctly multiplies price by qty
+  const subtotal = cart.reduce((sum, item) => sum + item.price * item.qty, 0);
 
   const discounted = subtotal - discount;
 
